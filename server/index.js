@@ -5,6 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
+const crypto = require('crypto');
 
 const app = express();
 const PORT = process.env.PORT || 4000;
@@ -44,7 +45,72 @@ function admin(req, res, next) {
   if (req.user.role !== 'admin') return res.status(403).json({ message: 'Akses admin diperlukan.' });
   next();
 }
+
 app.get('/api/health', (req, res) => res.json({ ok: true, app: 'NETSTORE API' }));
+
+// PayListen sends Android payment-notification signals. This endpoint records
+// them for reconciliation; a notification alone NEVER confirms an order or credits a wallet.
+function safeTokenEqual(received, expected) {
+  if (typeof received !== 'string' || typeof expected !== 'string' || !received || !expected) return false;
+  const a = Buffer.from(received);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+app.post('/api/webhooks/paylisten', (req, res) => {
+  const expected = process.env.PAYLISTEN_WEBHOOK_TOKEN;
+  const received = req.get('x-paylisten-token') || req.get('authorization')?.replace(/^Bearer\\s+/i, '');
+  if (!expected || !safeTokenEqual(received, expected)) {
+    return res.status(401).json({ ok: false, message: 'Webhook token tidak valid.' });
+  }
+
+  const payload = req.body || {};
+  const amountText = String(payload.nominal ?? payload.amount ?? '').replace(/[^0-9]/g, '');
+  const amount = Number(amountText);
+  if (!amountText || !Number.isSafeInteger(amount) || amount <= 0) {
+    return res.status(400).json({ ok: false, message: 'Nominal pembayaran tidak valid.' });
+  }
+  const message = String(payload.message || '').slice(0, 1000);
+  const explicitKey = req.get('x-idempotency-key') || payload.event_id;
+  const fingerprintInput = JSON.stringify({
+    nominal: amount,
+    message,
+    ts: payload.ts ?? payload.timestamp ?? null
+  });
+  const eventKey = String(explicitKey || crypto.createHash('sha256').update(fingerprintInput).digest('hex'));
+
+  const db = readDB();
+  db.paylistenNotifications = Array.isArray(db.paylistenNotifications) ? db.paylistenNotifications : [];
+  const duplicate = db.paylistenNotifications.find(item => item.eventKey === eventKey);
+  if (duplicate) {
+    return res.status(200).json({ ok: true, duplicate: true, notificationId: duplicate.id, status: duplicate.status });
+  }
+
+  const notification = {
+    id: Date.now() + Math.floor(Math.random() * 1000),
+    eventKey,
+    amount,
+    message,
+    receivedAt: new Date().toISOString(),
+    status: 'PERLU_VERIFIKASI',
+    matchedOrderId: null,
+    source: 'PayListen'
+  };
+  db.paylistenNotifications.push(notification);
+  writeDB(db);
+  return res.status(202).json({
+    ok: true,
+    accepted: true,
+    notificationId: notification.id,
+    status: notification.status,
+    message: 'Notifikasi dicatat. Verifikasi transaksi melalui payment gateway/bank sebelum menyelesaikan pesanan atau menambah saldo.'
+  });
+});
+
+app.get('/api/paylisten/notifications', auth, admin, (req, res) => {
+  const db = readDB();
+  const items = Array.isArray(db.paylistenNotifications) ? db.paylistenNotifications : [];
+  res.json(items.slice().reverse().slice(0, 100));
+});
 app.post('/api/auth/login', async (req, res) => {
   const { email, password } = req.body || {};
   const db = readDB();
