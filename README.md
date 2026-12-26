@@ -71,3 +71,19 @@ netstore/
   vite.config.js
   .env.example
 ```
+
+## Integrasi PayListen (penerimaan notifikasi)
+
+Endpoint webhook:
+`POST /api/webhooks/paylisten`
+
+Konfigurasi server:
+- Tambahkan `PAYLISTEN_WEBHOOK_TOKEN` pada file `.env` dengan token acak panjang.
+- Di aplikasi PayListen, atur URL ke `https://DOMAIN-KAMU/api/webhooks/paylisten`.
+- Kirim token yang sama pada header `X-PayListen-Token`.
+- Payload yang didukung: `{ "nominal": "12500", "message": "..." }`; alias `amount` juga diterima.
+- Opsional: kirim `X-Idempotency-Key` atau `event_id` agar pengiriman ulang event yang sama tidak tercatat dua kali.
+
+Endpoint memvalidasi token, nominal, dan duplikasi lalu menyimpan notifikasi dengan status `PERLU_VERIFIKASI`. Admin dapat melihat 100 notifikasi terakhir melalui `GET /api/paylisten/notifications` dengan JWT admin.
+
+**Penting:** notifikasi Android PayListen hanya sinyal awal, bukan bukti pembayaran. Fitur ini tidak otomatis menandai order lunas atau menambah saldo. Cocokkan transaksi melalui API/webhook resmi payment gateway/bank sebelum melakukan kredit saldo. Gunakan HTTPS dan jangan menaruh token di frontend.
